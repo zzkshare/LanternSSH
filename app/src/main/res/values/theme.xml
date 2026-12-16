@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">内网灯塔</string>
+    <string name="remember_login">记住登录凭据</string>
+    <string name="missing_port">页面需要端口 %1$d</string>
+    <string name="mapping_number">站点 %1$d</string>
+    <string name="https_label">HTTPS</string>
+    <string name="site_address" translatable="false">%1$s://%2$s%3$s</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#166956</item>
+        <item name="android:windowBackground">#F4F6F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F4F6F5</item>
+        <item name="android:navigationBarColor">#F4F6F5</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
