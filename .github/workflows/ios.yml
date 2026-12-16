@@ -16,8 +16,6 @@ jobs:
     name: LanternSSH · iOS arm64
     runs-on: macos-26-intel
     timeout-minutes: 25
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,8 +28,13 @@ jobs:
         run: |
           xcodebuild -version
           go version
-          command -v xcodegen || brew install xcodegen
-          xcodegen --version
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --max-time 90 -o xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Check Swift profiles and site matching
         run: |
           xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Lantern/KeyImport.swift ios/Lantern/LoopbackRoutes.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
