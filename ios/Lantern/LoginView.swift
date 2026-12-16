@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -12,6 +13,7 @@ struct LoginView: View {
     @State private var remember = true
     @State private var importing = false
     @State private var readTask: Task<Void, Never>?
+    @State private var importError: String?
     @State private var failure: String?
     private let profile: Profile
     private let onLogin: (Login, Bool) -> Void
@@ -41,6 +43,18 @@ struct LoginView: View {
                     .onChange(of: useKey) { _, _ in clearInput() }
                     if useKey {
                         keyPicker
+                        HStack {
+                            Text("粘贴私钥文本")
+                            Spacer()
+                            PasteButton(payloadType: String.self) { strings in
+                                pasteKey(strings)
+                            }
+                            .accessibilityLabel("粘贴私钥")
+                            .disabled(readTask != nil)
+                        }
+                        if let importError {
+                            Text(importError).font(.footnote).foregroundStyle(.red)
+                        }
                         SecureField("私钥口令（可选）", text: $secret)
                             .submitLabel(.go)
                             .onSubmit(connect)
@@ -54,7 +68,7 @@ struct LoginView: View {
                     Text("登录方式")
                 } footer: {
                     if useKey {
-                        Text("请选择不超过 128 KB 的 SSH 私钥文件。没有口令时可直接连接。")
+                        Text("可选 .txt、.pem 或无后缀文件，最大 128 KB。若文件变灰，可在本机粘贴完整的 OpenSSH 或 PEM 私钥，含首尾两行。粘贴后请清空剪贴板。")
                     }
                 }
                 Section {
@@ -76,8 +90,12 @@ struct LoginView: View {
                     Button("连接", action: connect).disabled(!canConnect)
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data],
-                          allowsMultipleSelection: false, onCompletion: importKey)
+            .sheet(isPresented: $importing) {
+                KeyFilePicker { url in
+                    importing = false
+                    if let url { importKey(url) }
+                }
+            }
             .alert("请检查登录凭据", isPresented: Binding(
                 get: { failure != nil }, set: { if !$0 { failure = nil } }
             )) {
@@ -86,6 +104,7 @@ struct LoginView: View {
                 Text(failure ?? "")
             }
             .onDisappear {
+                guard !importing else { return }
                 readTask?.cancel()
                 clearInput()
             }
@@ -103,7 +122,7 @@ struct LoginView: View {
                 if readTask != nil {
                     ProgressView()
                 } else if key != nil {
-                    Text(keyName)
+                    Label(keyName, systemImage: "checkmark.circle.fill")
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .foregroundStyle(.secondary)
@@ -131,44 +150,94 @@ struct LoginView: View {
         secret = ""
         key = nil
         keyName = ""
+        importError = nil
     }
 
-    private func importKey(_ result: Result<[URL], Error>) {
-        if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }
-        guard let url = try? result.get().first else {
-            failure = "无法打开所选文件，请重新选择私钥"
-            return
-        }
+    private func pasteKey(_ strings: [String]) {
+        guard useKey, readTask == nil else { return }
         key = nil
         keyName = ""
+        do {
+            guard strings.count == 1, let text = strings.first else {
+                throw LanternDataError("请一次只粘贴一份完整的 SSH 私钥")
+            }
+            key = try KeyImport.parse(text)
+            keyName = "已粘贴"
+            importError = nil
+        } catch {
+            importError = error.localizedDescription
+        }
+    }
+
+    private func importKey(_ url: URL) {
+        key = nil
+        keyName = ""
+        importError = nil
         readTask = Task { @MainActor in
             defer { readTask = nil }
             do {
                 let bytes = try await Task.detached(priority: .userInitiated) {
-                    try Self.readKey(url)
+                    defer { Self.discardImportCopy(url) }
+                    return try KeyImport.read(url)
                 }.value
                 guard !Task.isCancelled else { return }
                 key = bytes
                 keyName = url.lastPathComponent
             } catch {
                 guard !Task.isCancelled else { return }
-                failure = (error as? LanternDataError)?.message ?? "无法读取私钥文件，请检查文件访问权限"
+                importError = (error as? LanternDataError)?.message ?? "无法读取私钥，请先存到“我的 iPhone”或粘贴完整的私钥文本"
             }
         }
     }
 
-    nonisolated private static func readKey(_ url: URL) throws -> Data {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        let limit = 128 * 1024
-        var bytes = Data()
-        while let chunk = try file.read(upToCount: limit + 1 - bytes.count), !chunk.isEmpty {
-            bytes.append(chunk)
-            if bytes.count > limit { throw LanternDataError("私钥文件不能超过 128 KB") }
+    // Only remove the picker's disposable copy in our sandbox. Never remove
+    // an external URL, a symbolic link, or a directory returned by a provider.
+    nonisolated private static func discardImportCopy(_ url: URL) {
+        let manager = FileManager.default
+        guard url.isFileURL,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return }
+        var roots = [manager.temporaryDirectory]
+        if let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(documents.appendingPathComponent("Inbox", isDirectory: true))
         }
-        guard !bytes.isEmpty else { throw LanternDataError("所选私钥文件为空") }
-        return bytes
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if roots.contains(where: { path.hasPrefix($0.resolvingSymlinksInPath().standardizedFileURL.path + "/") }) {
+            try? manager.removeItem(at: url)
+        }
+    }
+}
+
+/// Import a copy so providers that don't support opening a document in place
+/// can still supply a key. Content checks run only after the user picks it.
+private struct KeyFilePicker: UIViewControllerRepresentable {
+    let completion: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(completion) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item, .data, .text, .plainText], asCopy: true
+        )
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let completion: (URL?) -> Void
+
+        init(_ completion: @escaping (URL?) -> Void) { self.completion = completion }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            completion(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            completion(nil)
+        }
     }
 }

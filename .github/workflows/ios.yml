@@ -34,7 +34,7 @@ jobs:
           xcodegen --version
       - name: Check Swift profiles and site matching
         run: |
-          xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
+          xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Lantern/KeyImport.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
           "$RUNNER_TEMP/check-models"
       - name: Test SSH forwarding on loopback
         working-directory: ios/engine
