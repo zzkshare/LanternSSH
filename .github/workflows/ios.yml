@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     name: LanternSSH · iOS arm64
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 25
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -32,6 +32,10 @@ jobs:
           go version
           command -v xcodegen || brew install xcodegen
           xcodegen --version
+      - name: Check Swift profiles and site matching
+        run: |
+          xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
+          "$RUNNER_TEMP/check-models"
       - name: Test SSH forwarding on loopback
         working-directory: ios/engine
         run: |

@@ -57,6 +57,23 @@ struct BrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if let hint = browser.resource {
+                HStack {
+                    Text("网页资源需要端口 \(String(hint.site.port))")
+                        .font(.subheadline)
+                    Spacer()
+                    Button("添加端口") { browser.pending = hint }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(adding)
+                    Button { browser.resource = nil } label: {
+                        Image(systemName: "xmark").frame(width: 34, height: 38)
+                    }
+                    .accessibilityLabel("忽略此端口")
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(.teal.opacity(0.09))
+            }
             Divider()
             controls
         }
@@ -84,7 +101,7 @@ struct BrowserView: View {
         ), presenting: browser.pending) { request in
             TextField("站点名（留空使用网页标题）", text: $newName)
             Button("取消", role: .cancel) { newName = "" }
-            Button("添加并打开") {
+            Button(request.isResource ? "添加并刷新" : "添加并打开") {
                 var site = request.site
                 site.name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
                 newName = ""
@@ -94,7 +111,7 @@ struct BrowserView: View {
                     do {
                         try site.validate()
                         try await onAdd(site)
-                        browser.openAdded(site, url: request.url)
+                        browser.openAdded(site, request: request)
                     } catch {
                         browser.notice = error.localizedDescription
                     }
@@ -234,8 +251,9 @@ private struct NewDestination {
     let site: Site
     let url: URL
     let origin: String
+    let isResource: Bool
 
-    init?(_ url: URL) {
+    init?(_ url: URL, isResource: Bool = false) {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host.flatMap(LanternHost.canonical), url.user == nil, url.password == nil,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
@@ -246,6 +264,7 @@ private struct NewDestination {
         guard (try? site.validate()) != nil, site.matches(url) else { return nil }
         self.site = site
         self.url = url
+        self.isResource = isResource
         let authority = host.contains(":") ? "[\(host)]" : host
         origin = "\(scheme)://\(authority):\(port)"
     }
@@ -270,11 +289,50 @@ private struct NewDestination {
     }
 }
 
+/// Watch failed DOM resource loads in an isolated content world. The page has
+/// no bridge to Swift and the observer sends only an origin, never a URL path.
+@MainActor
+private final class ResourceObserver: NSObject, WKScriptMessageHandler {
+    weak var session: BrowserSession?
+
+    func attach(to controller: WKUserContentController) {
+        let script = """
+        (() => {
+          const reported = new Set();
+          window.addEventListener('error', event => {
+            if (!event.isTrusted || reported.size >= 16) return;
+            const target = event.target;
+            if (!(target instanceof Element)) return;
+            const address = target.currentSrc || target.src || target.href;
+            if (typeof address !== 'string' || !address) return;
+            try {
+              const url = new URL(address, document.baseURI);
+              if (!['http:', 'https:'].includes(url.protocol) || url.hostname !== location.hostname ||
+                  url.port === location.port || reported.has(url.origin)) return;
+              reported.add(url.origin);
+              window.webkit.messageHandlers.failedOrigin.postMessage(url.origin);
+            } catch {}
+          }, true);
+        })();
+        """
+        controller.add(self, contentWorld: .defaultClient, name: "failedOrigin")
+        controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: true, in: .defaultClient))
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let source = message.frameInfo.request.url,
+              let address = message.body as? String, let url = URL(string: address) else { return }
+        session?.suggestResource(url, source: source)
+    }
+}
+
 @MainActor
 private final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var webView: WKWebView?
     @Published var sites: [Site] = []
     @Published var pending: NewDestination?
+    @Published var resource: NewDestination?
     @Published var notice: String?
     @Published private(set) var failure: String?
     @Published private(set) var progress: Double = 0
@@ -313,6 +371,9 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         store.proxyConfigurations = [proxy]
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
+        let observer = ResourceObserver()
+        observer.session = self
+        observer.attach(to: config.userContentController)
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.allowsBackForwardNavigationGestures = true
@@ -342,6 +403,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         webView?.stopLoading()
         webView = nil
         pending = nil
+        resource = nil
         page = nil
         selected = nil
         successfulSite = nil
@@ -364,12 +426,27 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         if match(url) != nil { load(url) } else { pending = destination }
     }
 
-    func openAdded(_ site: Site, url: URL) {
-        guard webView != nil, site.matches(url) else { return }
+    func suggestResource(_ url: URL, source: URL) {
+        guard resource == nil, let current, current.matches(source),
+              let target = NewDestination(url, isResource: true),
+              LanternHost.canonical(current.host) == target.site.host,
+              !sites.contains(where: {
+                  LanternHost.canonical($0.host) == target.site.host && $0.port == target.site.port
+              }) else { return }
+        resource = target
+    }
+
+    func openAdded(_ site: Site, request: NewDestination) {
+        guard webView != nil, site.matches(request.url) else { return }
         // The parent can publish its updated profile after the asynchronous add succeeds.
         if !sites.contains(where: { $0.id == site.id }) { sites.append(site) }
+        if request.isResource {
+            resource = nil
+            refresh()
+            return
+        }
         selected = site.id
-        load(url)
+        load(request.url)
     }
 
     func refresh() {
@@ -427,6 +504,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        resource = nil
         finished = false
         successfulSite = nil
         failure = nil
