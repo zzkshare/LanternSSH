@@ -3,6 +3,7 @@ package engine
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -112,6 +113,14 @@ func serveTestPage(ch ssh.NewChannel) {
 	}
 	if ch.ChannelType() != "direct-tcpip" || ssh.Unmarshal(ch.ExtraData(), &dest) != nil {
 		ch.Reject(ssh.Prohibited, "denied")
+		return
+	}
+	switch dest.Host {
+	case "disabled.test":
+		ch.Reject(ssh.Prohibited, "private test message")
+		return
+	case "offline.test":
+		ch.Reject(ssh.ConnectionFailed, "private test message")
 		return
 	}
 	stream, requests, err := ch.Accept()
@@ -244,6 +253,99 @@ func TestForwardAndAdd(t *testing.T) {
 	}
 	checkPage(t, 0, loopback(added), "[::1]:9090")
 	checkPage(t, proxy, "[::1]:9090", "[::1]:9090")
+}
+
+func TestLoopbackSamePortAndDiagnostics(t *testing.T) {
+	f := startFixture(t)
+	first := Site{Host: "127.0.0.1", Port: freePort(t)}
+	f.config.Sites = []Site{{Host: "portal.test", Port: 8443}, first}
+	s, err := Connect(f.config, f.password, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.LocalPorts()[1] != first.Port || s.Diagnostic(first) != "" {
+		t.Fatal("expected a same-port listener without any attempts")
+	}
+	next := Site{Host: "127.0.0.1", Port: freePort(t)}
+	if port, err := s.Add(next); err != nil || port != next.Port {
+		t.Fatalf("same-port Add returned %d: %v", port, err)
+	}
+	for _, site := range []Site{first, next} {
+		addr := loopback(site.Port)
+		checkPage(t, 0, addr, addr)
+		if got := s.Diagnostic(site); got != "本地映射 · SSH 通道已建立" {
+			t.Fatalf("local diagnostic: %q", got)
+		}
+		checkPage(t, s.ProxyPort(), addr, addr)
+		if got := s.Diagnostic(site); got != "SOCKS 代理 · SSH 通道已建立" {
+			t.Fatalf("proxy diagnostic: %q", got)
+		}
+	}
+	if got := s.Diagnostic(f.config.Sites[0]); got != "" {
+		t.Fatalf("unused site inherited a diagnostic: %q", got)
+	}
+}
+
+func TestLoopbackFallsBackAfterFixedPortAndOnAdd(t *testing.T) {
+	f := startFixture(t)
+	fixed := freePort(t)
+	f.config.Sites = []Site{
+		{Host: "127.0.0.1", Port: fixed},
+		{Host: "portal.test", Port: 8443, LocalPort: fixed},
+	}
+	s, err := Connect(f.config, f.password, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ports := s.LocalPorts()
+	if ports[0] == 0 || ports[0] == fixed || ports[1] != fixed {
+		t.Fatalf("fixed port must have priority: %v", ports)
+	}
+	checkPage(t, 0, loopback(ports[0]), loopback(fixed))
+	checkPage(t, 0, loopback(fixed), "portal.test:8443")
+	checkPage(t, s.ProxyPort(), loopback(fixed), loopback(fixed))
+
+	// The fixture itself already owns the requested loopback port.
+	extra := Site{Host: "127.0.0.1", Port: f.config.Port}
+	added, err := s.Add(extra)
+	if err != nil || added == 0 || added == extra.Port {
+		t.Fatalf("expected automatic Add fallback: %d, %v", added, err)
+	}
+	checkPage(t, 0, loopback(added), loopback(extra.Port))
+}
+
+func TestDiagnosticsLimitAndRedaction(t *testing.T) {
+	f := startFixture(t)
+	f.config.Sites = []Site{{Host: "disabled.test", Port: 80}, {Host: "offline.test", Port: 80}}
+	s, err := Connect(f.config, f.password, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	checkPage(t, 0, loopback(s.LocalPorts()[0]), "")
+	checkPage(t, s.ProxyPort(), "offline.test:80", "")
+	checkPage(t, s.ProxyPort(), "unmapped.test:80", "")
+	if got := s.Diagnostic(f.config.Sites[0]); got != "本地映射 · SSH 服务器禁止此端口转发" {
+		t.Fatalf("unexpected denied diagnostic: %q", got)
+	}
+	if got := s.Diagnostic(f.config.Sites[1]); got != "SOCKS 代理 · SSH 服务器无法连接目标服务" {
+		t.Fatalf("unexpected unreachable diagnostic: %q", got)
+	}
+	if s.Diagnostic(Site{Host: "unmapped.test", Port: 80}) != "" {
+		t.Fatal("unmapped traffic created a diagnostic")
+	}
+	s.mu.Lock()
+	count := len(s.routes)
+	s.mu.Unlock()
+	if count != len(f.config.Sites) {
+		t.Fatal("unmapped traffic grew the route table")
+	}
+	if dialStatus(fmt.Errorf("detail: %w", context.DeadlineExceeded)) != "SSH 通道连接超时" ||
+		dialStatus(errors.New("private test message")) != "SSH 通道建立失败" {
+		t.Fatal("unexpected timeout or generic failure diagnostic")
+	}
 }
 
 func TestBindRollbackAndClose(t *testing.T) {

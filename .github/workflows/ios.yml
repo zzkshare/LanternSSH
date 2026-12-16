@@ -34,13 +34,19 @@ jobs:
           xcodegen --version
       - name: Check Swift profiles and site matching
         run: |
-          xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Lantern/KeyImport.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
+          xcrun swiftc -swift-version 5 -parse-as-library ios/Lantern/Models.swift ios/Lantern/KeyImport.swift ios/Lantern/LoopbackRoutes.swift ios/Tests/ModelChecks.swift -o "$RUNNER_TEMP/check-models"
           "$RUNNER_TEMP/check-models"
       - name: Test SSH forwarding on loopback
         working-directory: ios/engine
         run: |
           go mod verify
           go test -mod=readonly -race ./...
+      - name: Open a Host-sensitive loopback page in native WebKit
+        run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx15.0 \
+            ios/Lantern/Models.swift ios/Lantern/LoopbackRoutes.swift ios/Lantern/WebRouting.swift \
+            ios/Tests/BrowserCheck.swift -o "$RUNNER_TEMP/check-browser"
+          python3 ios/Tests/check_browser.py "$RUNNER_TEMP/check-browser"
       - name: Compile SSH library for iPhone
         run: bash ios/build.sh engine
       - name: Build SwiftUI app

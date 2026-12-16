@@ -22,6 +22,7 @@ type request struct {
 
 type response struct {
 	Error       string `json:"error,omitempty"`
+	Diagnostic  string `json:"diagnostic,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	ProxyPort   int    `json:"proxyPort,omitempty"`
 	Ports       []int  `json:"ports,omitempty"`
@@ -64,6 +65,11 @@ func dispatch(r *request) response {
 		if _, err := current.Add(r.Site); err != nil {
 			return response{Error: err.Error()}
 		}
+	case "diagnose":
+		if current == nil || !current.Alive() {
+			return response{Diagnostic: "SSH 已断开"}
+		}
+		return response{Diagnostic: current.Diagnostic(r.Site), Alive: true}
 	case "status":
 	default:
 		return response{Error: "无法识别的隧道请求"}

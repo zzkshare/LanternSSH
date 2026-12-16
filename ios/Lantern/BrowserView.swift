@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import Network
 import SwiftUI
 import WebKit
 
@@ -9,9 +8,11 @@ struct BrowserView: View {
     let profile: Profile
     let initialIndex: Int
     let proxyPort: Int
+    let localPorts: [Int]
     let onClose: () -> Void
-    let onAdd: (Site) async throws -> Void
+    let onAdd: (Site) async throws -> Int
     let onTitle: (UUID, String) -> Void
+    let onDiagnostic: (Site) async -> String
 
     @StateObject private var browser = BrowserSession()
     @State private var editing = false
@@ -20,15 +21,17 @@ struct BrowserView: View {
     @State private var newName = ""
     @State private var adding = false
 
-    init(profile: Profile, initialIndex: Int, proxyPort: Int,
-         onClose: @escaping () -> Void, onAdd: @escaping (Site) async throws -> Void,
-         onTitle: @escaping (UUID, String) -> Void) {
+    init(profile: Profile, initialIndex: Int, proxyPort: Int, localPorts: [Int],
+         onClose: @escaping () -> Void, onAdd: @escaping (Site) async throws -> Int,
+         onTitle: @escaping (UUID, String) -> Void, onDiagnostic: @escaping (Site) async -> String) {
         self.profile = profile
         self.initialIndex = initialIndex
         self.proxyPort = proxyPort
+        self.localPorts = localPorts
         self.onClose = onClose
         self.onAdd = onAdd
         self.onTitle = onTitle
+        self.onDiagnostic = onDiagnostic
     }
 
     var body: some View {
@@ -41,6 +44,8 @@ struct BrowserView: View {
             ZStack {
                 if let webView = browser.webView {
                     BrowserPage(webView: webView)
+                } else if browser.failure == nil {
+                    ProgressView("正在准备内网页面")
                 }
                 if let message = browser.failure {
                     ContentUnavailableView {
@@ -79,13 +84,10 @@ struct BrowserView: View {
         }
         .background(.regularMaterial)
         .tint(.teal)
-        .onAppear {
-            browser.start(sites: profile.sites, index: initialIndex, port: proxyPort, onTitle: onTitle)
-        }
-        .onChange(of: profile.sites) { _, sites in browser.sites = sites }
-        .onChange(of: proxyPort) { _, port in
+        .task(id: proxyPort) {
             browser.close()
-            browser.start(sites: profile.sites, index: initialIndex, port: port, onTitle: onTitle)
+            await browser.start(sites: profile.sites, index: initialIndex, port: proxyPort,
+                                localPorts: localPorts, onTitle: onTitle, onDiagnostic: onDiagnostic)
         }
         .onDisappear { browser.close() }
         .sheet(isPresented: $editing, onDismiss: {
@@ -110,8 +112,8 @@ struct BrowserView: View {
                     defer { adding = false }
                     do {
                         try site.validate()
-                        try await onAdd(site)
-                        browser.openAdded(site, request: request)
+                        let port = try await onAdd(site)
+                        try await browser.openAdded(site, port: port, request: request)
                     } catch {
                         browser.notice = error.localizedDescription
                     }
@@ -342,6 +344,10 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     @Published private var page: URL?
     private var subscriptions = Set<AnyCancellable>()
     private var onTitle: ((UUID, String) -> Void)?
+    private var onDiagnostic: ((Site) async -> String)?
+    private var routes = LoopbackRoutes()
+    private var loopbackRules: WKContentRuleList?
+    private var diagnosticTask: Task<Void, Never>?
     private var successfulSite: UUID?
     private var finished = false
 
@@ -355,22 +361,29 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         return parts.string ?? ""
     }
 
-    func start(sites: [Site], index: Int, port: Int, onTitle: @escaping (UUID, String) -> Void) {
+    func start(sites: [Site], index: Int, port: Int, localPorts: [Int],
+               onTitle: @escaping (UUID, String) -> Void,
+               onDiagnostic: @escaping (Site) async -> String) async {
         guard webView == nil else { return }
-        guard sites.indices.contains(index), (1...65535).contains(port),
-              let proxyPort = NWEndpoint.Port(String(port)) else {
+        guard sites.indices.contains(index) else {
             failure = "隧道或站点配置无效，请重新连接。"
             return
         }
         self.sites = sites
         self.onTitle = onTitle
-        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: proxyPort)
-        var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
-        proxy.allowFailover = false
-        let store = WKWebsiteDataStore.nonPersistent()
-        store.proxyConfigurations = [proxy]
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = store
+        self.onDiagnostic = onDiagnostic
+        failure = nil
+        let config: WKWebViewConfiguration
+        do {
+            routes = try LoopbackRoutes(sites: sites, ports: localPorts)
+            let list = try await WebRouting.rules(for: routes)
+            guard !Task.isCancelled else { return }
+            config = try WebRouting.configuration(proxyPort: port, rules: list)
+            loopbackRules = list
+        } catch {
+            failure = "无法准备本地端口映射。\n\(error.localizedDescription)"
+            return
+        }
         let observer = ResourceObserver()
         observer.session = self
         observer.attach(to: config.userContentController)
@@ -398,10 +411,14 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     }
 
     func close() {
+        diagnosticTask?.cancel()
+        diagnosticTask = nil
         subscriptions.removeAll()
         webView?.navigationDelegate = nil
         webView?.stopLoading()
         webView = nil
+        loopbackRules = nil
+        routes = LoopbackRoutes()
         pending = nil
         resource = nil
         page = nil
@@ -409,6 +426,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         successfulSite = nil
         finished = false
         onTitle = nil
+        onDiagnostic = nil
     }
 
     func select(_ site: Site) {
@@ -427,7 +445,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     }
 
     func suggestResource(_ url: URL, source: URL) {
-        guard resource == nil, let current, current.matches(source),
+        guard resource == nil, let current, current.matches(routes.original(source)),
               let target = NewDestination(url, isResource: true),
               LanternHost.canonical(current.host) == target.site.host,
               !sites.contains(where: {
@@ -436,9 +454,17 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         resource = target
     }
 
-    func openAdded(_ site: Site, request: NewDestination) {
-        guard webView != nil, site.matches(request.url) else { return }
-        // The parent can publish its updated profile after the asynchronous add succeeds.
+    func openAdded(_ site: Site, port: Int, request: NewDestination) async throws {
+        guard let web = webView, site.matches(request.url) else { return }
+        var updated = routes
+        try updated.add(site, port: port)
+        let list = try await WebRouting.rules(for: updated)
+        guard webView === web else { return }
+        let controller = web.configuration.userContentController
+        if let old = loopbackRules { controller.remove(old) }
+        controller.add(list)
+        loopbackRules = list
+        routes = updated
         if !sites.contains(where: { $0.id == site.id }) { sites.append(site) }
         if request.isResource {
             resource = nil
@@ -459,11 +485,13 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
 
     private func load(_ url: URL) {
         guard match(url) != nil else { return }
+        diagnosticTask?.cancel()
         failure = nil
         finished = false
         successfulSite = nil
-        show(url)
-        webView?.load(URLRequest(url: url))
+        let target = routes.transport(url)
+        show(target)
+        webView?.load(URLRequest(url: target))
     }
 
     private func match(_ url: URL) -> Site? {
@@ -471,20 +499,28 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         return sites.first { $0.matches(url) }
     }
 
-    private func show(_ url: URL) {
+    private func show(_ transport: URL) {
+        let url = routes.original(transport)
         guard let site = match(url) else { return }
         selected = site.id
         page = url
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-        guard let url = action.request.url else { return .cancel }
+        guard let transport = action.request.url else { return .cancel }
+        let url = routes.original(transport)
         let main = action.targetFrame?.isMainFrame ?? true
         let userLink = action.navigationType == .linkActivated && action.request.httpMethod == "GET"
         guard match(url) != nil else {
-            if main, userLink, pending == nil, let destination = NewDestination(url) {
+            let redirected = action.navigationType == .other && action.request.httpMethod == "GET"
+                && url.host == current?.url?.host
+            if main, (userLink || redirected), pending == nil, let destination = NewDestination(url) {
                 pending = destination
             }
+            return .cancel
+        }
+        if routes.transport(url) != transport {
+            if main && action.request.httpMethod == "GET" { load(url) }
             return .cancel
         }
         if action.targetFrame == nil {
@@ -496,14 +532,19 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard let http = response.response as? HTTPURLResponse, let url = http.url,
-              let site = match(url), response.canShowMIMEType else { return .cancel }
+              let site = match(routes.original(url)), response.canShowMIMEType else { return .cancel }
         if response.isForMainFrame {
+            if http.statusCode == 403, routes.original(url) != url {
+                failure = "站点拒绝了转发端口的请求（HTTP 403）。请断开后检查本地端口是否能与目标端口保持一致。"
+                return .cancel
+            }
             successfulSite = (200..<300).contains(http.statusCode) ? site.id : nil
         }
         return .allow
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        diagnosticTask?.cancel()
         resource = nil
         finished = false
         successfulSite = nil
@@ -518,7 +559,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     private func useTitle() {
         guard finished, let id = successfulSite, let url = webView?.url,
               let title = webView?.title, let index = sites.firstIndex(where: { $0.id == id }),
-              sites[index].matches(url), sites[index].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              sites[index].matches(routes.original(url)), sites[index].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
         var site = sites[index]
         site.nameFromTitle(title)
@@ -545,6 +586,16 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         if item.domain == NSURLErrorDomain && item.code == NSURLErrorCancelled { return }
         finished = false
         successfulSite = nil
-        failure = "请检查 SSH 隧道、目标服务与证书。\n\(error.localizedDescription)"
+        diagnosticTask?.cancel()
+        let summary = "\(error.localizedDescription)\n\(item.domain) \(String(item.code))"
+        failure = summary
+        guard let current, let onDiagnostic, let original = page ?? current.url else { return }
+        let endpoint = routes.transport(original)
+        let route = endpoint.host == "127.0.0.1" ? "本地端口 \(String(endpoint.port ?? current.port))" : "浏览器代理"
+        diagnosticTask = Task { @MainActor [weak self] in
+            let result = await onDiagnostic(current)
+            guard !Task.isCancelled else { return }
+            self?.failure = "\(summary)\n\(route) · \(result)"
+        }
     }
 }

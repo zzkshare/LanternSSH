@@ -10,6 +10,7 @@ struct TunnelRequest: Encodable {
 
 struct TunnelReply: Decodable {
     let error: String?
+    let diagnostic: String?
     let fingerprint: String?
     let proxyPort: Int?
     let ports: [Int]?

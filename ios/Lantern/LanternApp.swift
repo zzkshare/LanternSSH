@@ -242,9 +242,10 @@ private struct ActiveBrowser: View {
     @ObservedObject var model: Connections
 
     var body: some View {
-        if let profile = model.current, let port = model.session?.proxyPort {
+        if let profile = model.current, let port = model.session?.proxyPort, let ports = model.session?.ports {
             BrowserView(profile: profile, initialIndex: model.index, proxyPort: port,
-                        onClose: { model.browser = false }, onAdd: model.add, onTitle: model.title)
+                        localPorts: ports, onClose: { model.browser = false }, onAdd: model.add,
+                        onTitle: model.title, onDiagnostic: model.diagnose)
         }
     }
 }

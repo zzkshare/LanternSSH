@@ -32,7 +32,8 @@ struct ModelChecks {
         precondition(Site(host: "127.0.0.1:80").url == nil)
         precondition(Site(port: 65536).url == nil)
         try keyImportChecks()
-        print("Profile, site and key import checks passed")
+        try loopbackChecks()
+        print("Profile, site, key import and loopback checks passed")
     }
 
     private static func keyImportChecks() throws {
@@ -100,5 +101,72 @@ struct ModelChecks {
         try Data((boundary + " ").utf8).write(to: file)
         rejected("128 KB") { try KeyImport.read(file) }
         rejected("128 KB") { try KeyImport.parse(boundary + " ") }
+    }
+
+    private static func loopbackChecks() throws {
+        let web = Site(port: 1688)
+        let tls = Site(port: 443, https: true)
+        var routes = try LoopbackRoutes(sites: [web, tls, Site(host: "localhost", port: 1688)],
+                                        ports: [1688, 18443, 3333])
+        let same = URL(string: "http://127.0.0.1:1688/app")!
+        precondition(routes.transport(same) == same && routes.original(same) == same)
+        let source = URL(string: "https://127.0.0.1:443/a%2Fb?x=%2B&x=%26#tab")!
+        let translated = URL(string: "https://127.0.0.1:18443/a%2Fb?x=%2B&x=%26#tab")!
+        precondition(routes.transport(source) == translated && routes.original(translated) == source)
+        precondition(routes.transport(URL(string: "https://127.0.0.1/")!).port == 18443)
+        for text in ["http://localhost:1688/", "http://127.0.0.2:1688/", "http://[::1]:1688/",
+                     "http://127.0.0.1.example:1688/", "http://127.0.0.1:443/", "https://127.0.0.1:1688/",
+                     "ftp://127.0.0.1:1688/", "http://user@127.0.0.1:1688/", "https://example.org:18443/"] {
+            let url = URL(string: text)!
+            precondition(routes.transport(url) == url && routes.original(url) == url)
+        }
+        try routes.add(Site(port: 8080), port: 18080)
+        try routes.add(Site(port: 8080, path: "/status"), port: 28080)
+        let status = URL(string: "http://127.0.0.1:8080/status")!
+        precondition(routes.transport(status).port == 18080)
+        precondition(routes.original(URL(string: "http://127.0.0.1:28080/status")!) == status)
+        precondition((try? routes.add(Site(port: 18080), port: 30000)) == nil)
+        precondition((try? routes.add(Site(port: 30000), port: 8080)) == nil)
+        precondition((try? routes.add(Site(port: 30000), port: 18080)) == nil)
+        precondition((try? LoopbackRoutes(sites: [web], ports: [])) == nil)
+        precondition((try? LoopbackRoutes(sites: [web], ports: [0])) == nil)
+        precondition((try? LoopbackRoutes(sites: [Site(port: 65536)], ports: [1234])) == nil)
+        try routes.add(Site(port: 18080, https: true), port: 19090)
+        try routes.add(Site(port: 8000), port: 80)
+
+        let filters = try compiledFilters(routes)
+        precondition(filters.prefix(2).allSatisfy { $0.1 == "block" })
+        precondition(filters.dropFirst(2).allSatisfy { $0.1 == "ignore-previous-rules" })
+        for text in ["http://127.0.0.1:8080/", "http://127.0.0.1:180800/", "https://127.0.0.1:1688/",
+                     "https://127.0.0.1/", "wss://127.0.0.1:18080/", "ws://127.0.0.1:18443/",
+                     "http://127.0.0.1:3333/", "http://user:pass@127.0.0.1:1688/"] {
+            precondition(blocks(text, filters))
+        }
+        for text in ["http://127.0.0.1:1688/", "http://127.0.0.1:18080/status", "ws://127.0.0.1:18080/ws",
+                     "https://127.0.0.1:18443/", "wss://127.0.0.1:18443/socket", "http://127.0.0.1/",
+                     "ws://127.0.0.1:80/ws", "https://localhost:1688/", "http://127.0.0.10:1234/",
+                     "http://127.0.0.1.example:8080/", "https://example.org/?q=http://127.0.0.1:9999/"] {
+            precondition(!blocks(text, filters))
+        }
+        let empty = try compiledFilters(LoopbackRoutes())
+        precondition(blocks("http://127.0.0.1/", empty) && blocks("wss://127.0.0.1:1234/", empty))
+    }
+
+    private static func compiledFilters(_ routes: LoopbackRoutes) throws -> [(NSRegularExpression, String)] {
+        let json = try routes.encodedRules
+        let rules = try JSONDecoder().decode([[String: [String: String]]].self, from: Data(json.utf8))
+        return try rules.map { rule in
+            let regex = try NSRegularExpression(pattern: rule["trigger"]!["url-filter"]!, options: .caseInsensitive)
+            return (regex, rule["action"]!["type"]!)
+        }
+    }
+
+    private static func blocks(_ url: String, _ filters: [(NSRegularExpression, String)]) -> Bool {
+        let range = NSRange(url.startIndex..<url.endIndex, in: url)
+        var blocked = false
+        for (filter, action) in filters where filter.firstMatch(in: url, range: range) != nil {
+            blocked = action == "block"
+        }
+        return blocked
     }
 }

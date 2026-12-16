@@ -142,7 +142,15 @@ final class Connections: ObservableObject {
         }
     }
 
-    func add(_ site: Site) async throws {
+    func diagnose(_ site: Site) async -> String {
+        guard session != nil else { return "SSH 已断开" }
+        do {
+            let reply = try await tunnel.send(TunnelRequest(op: "diagnose", site: site))
+            return reply.diagnostic ?? "隧道尚未收到此站点的连接请求"
+        } catch { return "无法读取隧道状态" }
+    }
+
+    func add(_ site: Site) async throws -> Int {
         guard session != nil, !busy, let profile = current else { throw LanternDataError("SSH 连接不可用") }
         try site.validate()
         busy = true
@@ -153,8 +161,13 @@ final class Connections: ObservableObject {
             guard next.first?.id == profile.id else { throw LanternDataError("连接已切换") }
             next[0].sites.append(site)
             try check(result, for: next[0])
+            guard let ports = result.ports, let port = ports.last else {
+                throw LanternDataError("没有获得新增站点的本地端口")
+            }
+            _ = try LoopbackRoutes(sites: next[0].sites, ports: ports)
             try persist(next)
             session = result
+            return port
         } catch {
             await close()
             notice = error.localizedDescription
