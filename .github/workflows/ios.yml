@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     name: LanternSSH · iOS arm64
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 25
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -43,7 +43,7 @@ jobs:
           go test -mod=readonly -race ./...
       - name: Open a Host-sensitive loopback page in native WebKit
         run: |
-          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx15.0 \
+          xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
             ios/Lantern/Models.swift ios/Lantern/LoopbackRoutes.swift ios/Lantern/WebRouting.swift \
             ios/Tests/BrowserCheck.swift -o "$RUNNER_TEMP/check-browser"
           python3 ios/Tests/check_browser.py "$RUNNER_TEMP/check-browser"
