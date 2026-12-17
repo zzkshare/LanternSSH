@@ -58,6 +58,14 @@ struct ProfileEditor: View {
                     Label("添加站点", systemImage: "plus.circle.fill")
                         .frame(maxWidth: .infinity)
                 }
+
+                Section {
+                    Toggle("Chrome 兼容模式", isOn: $profile.usesChromeCompatibility)
+                } header: {
+                    Label("内置浏览器", systemImage: "safari")
+                } footer: {
+                    Text("此连接使用 Chrome iOS 标识，并兼容本机管理页的同源请求。关闭后恢复系统 WebKit 默认行为。")
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(isNew ? "新建连接" : "编辑连接")

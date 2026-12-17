@@ -11,7 +11,8 @@ private func fail(_ reason: String) -> Never {
 @main
 @MainActor
 final class BrowserCheck: NSObject, WKNavigationDelegate {
-    private let expected = "http://127.0.0.1:1688/"
+    private let expected = "http://127.0.0.1:1688/private?test=hidden"
+    private let chrome = CommandLine.arguments.contains("--chrome")
     private var web: WKWebView?
     private var status: Int?
 
@@ -29,7 +30,7 @@ final class BrowserCheck: NSObject, WKNavigationDelegate {
     }
 
     private func start() async throws {
-        let site = Site(host: "127.0.0.1", port: 1688)
+        let site = Site(host: "127.0.0.1", port: 1688, path: "/private?test=hidden")
         let routes = try LoopbackRoutes(sites: [site], ports: [1688])
         guard let url = site.url, routes.transport(url).absoluteString == expected else {
             fail("unexpected transport address")
@@ -37,7 +38,14 @@ final class BrowserCheck: NSObject, WKNavigationDelegate {
         let rules = try await WebRouting.rules(for: routes)
         // Nothing listens on 18182. A proxied request must fail this check.
         let config = try WebRouting.configuration(proxyPort: 18182, rules: rules)
-        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        let view = WebRouting.webView(configuration: config, chromeCompatibility: chrome, isPad: false,
+                                      frame: NSRect(x: 0, y: 0, width: 390, height: 844))
+        if chrome {
+            precondition(view.customUserAgent == WebRouting.chromeUserAgent(isPad: false))
+            precondition(WebRouting.chromeUserAgent(isPad: true).contains("(iPad; CPU OS "))
+        } else {
+            precondition(view.customUserAgent == nil && config.userContentController.userScripts.isEmpty)
+        }
         web = view
         view.navigationDelegate = self
         view.load(URLRequest(url: routes.transport(url)))
@@ -55,12 +63,19 @@ final class BrowserCheck: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard status == 200, webView.url?.absoluteString == expected else { fail("missing main response") }
-        webView.evaluateJavaScript("document.title") { result, error in
-            guard error == nil, result as? String == "LanternLocal" else {
-                fail("unexpected title \(String(describing: result)), error \(String(describing: error))")
+        Task { @MainActor in
+            do {
+                let result = try await webView.callAsyncJavaScript(
+                    "return await window.check", arguments: [:], in: nil, contentWorld: .page
+                )
+                guard result as? String == "LanternLocal" else {
+                    fail("unexpected result \(String(describing: result))")
+                }
+                print("WKWebView loopback, UA and same-origin checks passed (Chrome mode: \(chrome))")
+                exit(0)
+            } catch {
+                fail(String(describing: error))
             }
-            print("WKWebView loopback check passed (HTTP 200, LanternLocal)")
-            exit(0)
         }
     }
 

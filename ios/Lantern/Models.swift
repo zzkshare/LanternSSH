@@ -125,6 +125,13 @@ struct Profile: Identifiable, Codable, Equatable {
     var port: Int = 22
     var username: String = ""
     var sites: [Site] = [Site()]
+    // Profiles written before 0.3.3 have no browser preference.
+    var chromeCompatibility: Bool? = nil
+
+    var usesChromeCompatibility: Bool {
+        get { chromeCompatibility ?? true }
+        set { chromeCompatibility = newValue }
+    }
 
     func validate() throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

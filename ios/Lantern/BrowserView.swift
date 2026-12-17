@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 
 @MainActor
@@ -87,7 +88,8 @@ struct BrowserView: View {
         .task(id: proxyPort) {
             browser.close()
             await browser.start(sites: profile.sites, index: initialIndex, port: proxyPort,
-                                localPorts: localPorts, onTitle: onTitle, onDiagnostic: onDiagnostic)
+                                localPorts: localPorts, chromeCompatibility: profile.usesChromeCompatibility,
+                                onTitle: onTitle, onDiagnostic: onDiagnostic)
         }
         .onDisappear { browser.close() }
         .sheet(isPresented: $editing, onDismiss: {
@@ -362,6 +364,7 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
     }
 
     func start(sites: [Site], index: Int, port: Int, localPorts: [Int],
+               chromeCompatibility: Bool,
                onTitle: @escaping (UUID, String) -> Void,
                onDiagnostic: @escaping (Site) async -> String) async {
         guard webView == nil else { return }
@@ -387,7 +390,8 @@ private final class BrowserSession: NSObject, ObservableObject, WKNavigationDele
         let observer = ResourceObserver()
         observer.session = self
         observer.attach(to: config.userContentController)
-        let web = WKWebView(frame: .zero, configuration: config)
+        let web = WebRouting.webView(configuration: config, chromeCompatibility: chromeCompatibility,
+                                     isPad: UIDevice.current.userInterfaceIdiom == .pad)
         web.navigationDelegate = self
         web.allowsBackForwardNavigationGestures = true
         web.allowsLinkPreview = false

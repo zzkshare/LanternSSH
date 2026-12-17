@@ -13,8 +13,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zzkshare.LanternSSH
-        MARKETING_VERSION: "0.3.2"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "0.3.3"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Bridge/Lantern.h
         GENERATE_INFOPLIST_FILE: NO
