@@ -40,11 +40,10 @@ final class BrowserCheck: NSObject, WKNavigationDelegate {
         let config = try WebRouting.configuration(proxyPort: 18182, rules: rules)
         let view = WebRouting.webView(configuration: config, chromeCompatibility: chrome, isPad: false,
                                       frame: NSRect(x: 0, y: 0, width: 390, height: 844))
-        if chrome {
-            precondition(view.customUserAgent == WebRouting.chromeUserAgent(isPad: false))
-            precondition(WebRouting.chromeUserAgent(isPad: true).contains("(iPad; CPU OS "))
-        } else {
-            precondition(view.customUserAgent == nil && config.userContentController.userScripts.isEmpty)
+        // Verify the effective UA on the wire and in JS. WebKit's default
+        // customUserAgent property can be an empty string instead of nil.
+        guard WebRouting.chromeUserAgent(isPad: true).contains("(iPad; CPU OS ") else {
+            fail("unexpected iPad platform")
         }
         web = view
         view.navigationDelegate = self

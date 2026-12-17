@@ -43,8 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not re.search(r"\(iPhone; CPU iPhone OS .+ CriOS/\d+\.\d+\.\d+\.\d+ Mobile/15E148 Safari/604\.1$", ua):
                 self.send_error(400, "Unexpected Chrome UA")
                 return
-        elif "CriOS/" in ua:
-            self.send_error(400, "Chrome UA still enabled")
+        elif "AppleWebKit/" not in ua or "CriOS/" in ua:
+            self.send_error(400, "Expected native WebKit UA")
             return
         self.server.user_agent = ua
         self.send_response(200)
@@ -77,8 +77,9 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for server.chrome in (False, True):
-                args = [sys.argv[1]] + (["--chrome"] if server.chrome else [])
+            for enabled in (False, True):
+                server.chrome = enabled
+                args = [sys.argv[1]] + (["--chrome"] if enabled else [])
                 subprocess.run(args, check=True, timeout=40)
         finally:
             server.shutdown()
